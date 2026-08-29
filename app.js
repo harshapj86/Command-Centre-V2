@@ -98,6 +98,48 @@ function currentKPIs() {
   return { periods, cur, prev, revDelta: pctDelta(cur.rev, prev.rev), gpDelta: pctDelta(cur.gp, prev.gp) };
 }
 
+// ---------- MoM / QoQ / YoY badges for KPI cards ----------
+// Anchored on the latest period within the current filter selection (or the latest
+// period overall when no period filter is set); always uses location-filtered history
+// so the badges stay meaningful even when a narrow period filter is applied.
+function growthAnchorPeriod() {
+  const filtered = filteredPeriods();
+  return filtered.length ? filtered[filtered.length - 1] : ALL_PERIODS[ALL_PERIODS.length - 1];
+}
+
+function buildValueMap(seriesArr, key) {
+  const m = new Map();
+  seriesArr.forEach(s => m.set(s.Period, s[key]));
+  return m;
+}
+
+function growthTriplet(valueMap) {
+  const anchor = growthAnchorPeriod();
+  const idx = ALL_PERIODS.indexOf(anchor);
+  if (idx < 0) return { mom: null, qoq: null, yoy: null };
+  const cur = valueMap.get(anchor) || 0;
+  const mom = idx > 0 ? pctDelta(cur, valueMap.get(ALL_PERIODS[idx - 1]) || 0) : null;
+  const yoy = idx >= 12 ? pctDelta(cur, valueMap.get(ALL_PERIODS[idx - 12]) || 0) : null;
+  const fqMap = new Map();
+  for (const p of ALL_PERIODS) { const fq = periodInfo.get(p)?.FQ; if (!fq) continue; fqMap.set(fq, (fqMap.get(fq) || 0) + (valueMap.get(p) || 0)); }
+  const fqArr = [...fqMap.entries()];
+  const curFQ = periodInfo.get(anchor)?.FQ;
+  const fqIdx = fqArr.findIndex(f => f[0] === curFQ);
+  const qoq = fqIdx > 0 ? pctDelta(fqArr[fqIdx][1], fqArr[fqIdx - 1][1]) : null;
+  return { mom, qoq, yoy };
+}
+
+function revenueGrowth() { return growthTriplet(buildValueMap(monthlySeriesFiltered(), 'Revenue')); }
+function gpGrowth() { return growthTriplet(buildValueMap(monthlySeriesFiltered(), 'GP')); }
+function csatGrowth() {
+  const cSet = filteredCentreSet();
+  const map = new Map(); // period -> [values]
+  for (const r of DATA.csat_actual) { if (!cSet.has(r.Centre)) continue; if (!map.has(r.Period)) map.set(r.Period, []); map.get(r.Period).push(r.CSAT); }
+  const valueMap = new Map();
+  for (const [p, vals] of map.entries()) valueMap.set(p, vals.reduce((a, b) => a + b, 0) / vals.length);
+  return growthTriplet(valueMap);
+}
+
 function fmtActivePill() {
   const bits = [];
   if (state.month !== 'all') bits.push(monthLabel(state.month));
@@ -258,13 +300,14 @@ function linregForecast(values, nAhead = 3) {
 // PAGE RENDERERS
 // ============================================================
 
-function kpiCard(label, val, delta, sparkVals, color) {
-  const dCls = delta == null ? 'flat' : deltaClass(delta);
-  const dTxt = delta == null ? 'no prior data' : `${deltaArrow(delta)} ${Math.abs(delta).toFixed(1)}% vs prior period`;
+function kpiCard(label, val, growth, sparkVals, color) {
+  const badge = (lbl, v) => v == null
+    ? `<span class="gbadge">${lbl} —</span>`
+    : `<span class="gbadge ${deltaClass(v)}">${lbl} ${deltaArrow(v)}${Math.abs(v).toFixed(1)}%</span>`;
   return `<div class="kpi-card">
     <div class="lbl">${label}</div>
     <div class="val">${val}</div>
-    <div class="delta ${dCls}">${dTxt}</div>
+    ${growth ? `<div class="kpi-deltas">${badge('MoM', growth.mom)}${badge('QoQ', growth.qoq)}${badge('YoY', growth.yoy)}</div>` : ''}
     ${sparkVals ? `<div class="spark">${sparkSVG(sparkVals, 100, 24, color)}</div>` : ''}
   </div>`;
 }
@@ -303,8 +346,8 @@ function renderExec() {
     <div class="hero"><h3>AI Executive Summary</h3><p>${summary}</p></div>
     <div class="section-label">Key Metrics</div>
     <div class="kpi-grid">
-      ${kpiCard('Revenue', fmtCr(cur.rev), revDelta, revSpark, '#2563eb')}
-      ${kpiCard('Gross Profit', fmtCr(cur.gp), gpDelta, series.map(s => s.gp !== undefined ? s.gp : s.GP), '#0ea5a0')}
+      ${kpiCard('Revenue', fmtCr(cur.rev), revenueGrowth(), revSpark, '#2563eb')}
+      ${kpiCard('Gross Profit', fmtCr(cur.gp), gpGrowth(), series.map(s => s.gp !== undefined ? s.gp : s.GP), '#0ea5a0')}
       ${kpiCard('GP Margin', fmtPct(avgGpPct), null, null)}
       ${kpiCard('Active Centres', fmtNum(centreArr.length), null, null)}
       ${kpiCard('Top Centre', topGrowers[0] ? topGrowers[0].name : '—', null, null)}
@@ -347,7 +390,7 @@ function renderRevenue() {
     <div class="page-title">Revenue Analytics</div>
     <div class="page-sub">Revenue trend, contribution mix and top items for the selected filters</div>
     <div class="kpi-grid">
-      ${kpiCard('Total Revenue', fmtCr(cur.rev), null, series.slice(-12).map(s => s.Revenue), '#2563eb')}
+      ${kpiCard('Total Revenue', fmtCr(cur.rev), revenueGrowth(), series.slice(-12).map(s => s.Revenue), '#2563eb')}
       ${kpiCard('Business Units', fmtNum(buMap.size), null, null)}
       ${kpiCard('States Covered', fmtNum(stateMap.size), null, null)}
       ${kpiCard('Avg Monthly Revenue', fmtCr(shown.length ? shown.reduce((a, s) => a + s.Revenue, 0) / shown.length : null), null, null)}
@@ -390,7 +433,7 @@ function renderGP() {
     <div class="page-sub">Gross profit trend and margin distribution across centres</div>
     ${gpCaveatBanner()}
     <div class="kpi-grid">
-      ${kpiCard('Total GP', fmtCr(cur.gp), null, series.slice(-12).map(s => s.GP), '#0ea5a0')}
+      ${kpiCard('Total GP', fmtCr(cur.gp), gpGrowth(), series.slice(-12).map(s => s.GP), '#0ea5a0')}
       ${kpiCard('GP Margin', fmtPct(avgGp), null, null)}
       ${kpiCard('Best Margin Centre', centreArr[0] ? centreArr[0].name : '—', null, null)}
       ${kpiCard('Weakest Margin Centre', centreArr.length ? centreArr[centreArr.length - 1].name : '—', null, null)}
@@ -437,7 +480,7 @@ function renderCSAT() {
     <div class="page-title">CSAT Dashboard</div>
     <div class="page-sub">Customer satisfaction trend and centre-level scores</div>
     <div class="kpi-grid">
-      ${kpiCard('Avg CSAT', fmtPct(overallAvg), null, trend.map(t => t.avg), '#7c3aed')}
+      ${kpiCard('Avg CSAT', fmtPct(overallAvg), csatGrowth(), trend.map(t => t.avg), '#7c3aed')}
       ${kpiCard('Centres Tracked', fmtNum(centreAvg.length), null, null)}
       ${kpiCard('Best Centre', centreAvg[0] ? `${centreAvg[0].centre} (${fmtPct(centreAvg[0].avg)})` : '—', null, null)}
       ${kpiCard('Below 85%', fmtNum(below85.length), null, null)}
